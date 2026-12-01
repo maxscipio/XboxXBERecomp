@@ -923,6 +923,7 @@ std::string FixedVertexHlsl(uint16_t regs, bool pretransformed, uint64_t decode,
         s += "    float w = rhw.w == 0 ? 1 : 1 / rhw.w;\n";
         s += "    oPos = float4(rhw.xy, rhw.z / surf.z, w);\n";
         s += "    oPos.x = hud.y + (oPos.x - hud.y) * (1 + hud.x);  // ultrawide: 2D drawn in a centred 16:9 part\n";
+        s += "    oPos.x += hud.w;  // g_hud_width: 2D laid out for a narrower screen, centred\n";
     } else {
         s += "    float4 ip = float4(" + v(0, "float4(0,0,0,1)") + ".xyz, 1);\n";
         s += "    precise float4 cp = mul(ip, wvp);\n";

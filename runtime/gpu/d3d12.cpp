@@ -923,6 +923,8 @@ private:
         t.ms_dirty = false;
     }
     float HudSqueeze(const State& s, const Assembled& a) const;
+    float HudShift(const State& s, const Assembled& a) const;
+    static bool HudExtent(const Assembled& a, float& lo, float& hi);
     float Widen3D(const Assembled& a) const;
     float XStretch(uint32_t gw, uint32_t gh) const {
         if (ext_ || !guest_h_ || gh != guest_h_ || gw < gh || aspect_ <= 0) return 1;
@@ -3584,6 +3586,13 @@ void D3D12Backend::CaptureDraw(const State& s, uint32_t prim, uint32_t count, co
                 k.smask, k.swmask, k.sfail, k.szfail, k.spass);
     }
     CaptureTextures(s, stages);
+    if (!s.ps) {
+        for (int i = 0; i < 2; i++) {
+            const auto& t = s.tss[size_t(i)];
+            fprintf(cap_, " | tss%d c %X %X %X %X a %X %X %X %X res %X", i, t[kTssColorOp], t[kTssColorArg0], t[kTssColorArg1],
+                    t[kTssColorArg2], t[kTssAlphaOp], t[kTssAlphaArg0], t[kTssAlphaArg1], t[kTssAlphaArg2], t[kTssResultArg]);
+        }
+    }
 }
 
 // small draws: their inputs and constants; then ends the draw's line
@@ -4117,6 +4126,7 @@ void D3D12Backend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t 
     for (int i = 0; i < 4; i++) reads_target |= stages.rt[i] && !stages.info[i].shadow;
     c.hud[0] = reads_target ? 0 : HudSqueeze(s, a) - 1;
     c.hud[2] = Widen3D(a);
+    c.hud[3] = reads_target ? 0 : HudShift(s, a);
     c.hud[1] = (bound_rt_ ? bound_rt_->gw : guest_w_) * 0.5f;
     FillUvRectConstants(s, prim, count, a, sh, stages, c);
     UploadConstants(s, sh, k, stages, size, c);
@@ -4251,8 +4261,14 @@ void D3D12Backend::Clear(const State& s, uint32_t count, const uint8_t* rects, u
     PerfScope perf_clear{g_perf.clear};
     if (cap_) {
         CapStep(s.rt);
-        fprintf(cap_, "%04u clear rt %08X ds %08X flags %X color %08X z %.3f\n", cap_i_++, s.rt.data, s.zs.data, flags,
-                color, z);
+        fprintf(cap_, "%04u clear rt %08X ds %08X flags %X color %08X z %.3f rects %u", cap_i_++, s.rt.data, s.zs.data, flags,
+                color, z, count);
+        for (uint32_t i = 0; i < count && rects && i < 4; i++) {
+            int32_t r[4];
+            std::memcpy(r, rects + size_t(i) * sizeof(r), sizeof(r));
+            fprintf(cap_, " [%d %d %d %d]", r[0], r[1], r[2], r[3]);
+        }
+        fprintf(cap_, " viewport %d %d %d %d\n", int(s.viewport.x), int(s.viewport.y), int(s.viewport.w), int(s.viewport.h));
     }
     Target* rt = (flags & kClearTarget) ? EnsureTarget(s.rt, false) : nullptr;
     Target* ds = (flags & (kClearZ | kClearStencil)) ? EnsureTarget(s.zs, true) : nullptr;
@@ -4981,11 +4997,17 @@ float D3D12Backend::HudSqueeze(const State& s, const Assembled& a) const {
     bool tested = s.rs[kRsZEnable] && SimpleState(s, kMZFunc) != kCmpAlways;
     // a title that lays its 2D out for 4:3 (g_hud_4x3) has it kept in a centred 4:3 part; g_widen_3d does so at 16:9
     const float ref = app::g_hud_4x3 || (app::g_widen_3d && aspect_ <= kWide + 1e-3f) ? 4.0f / 3.0f : kWide;
-    if (!a.pretransformed || tested || aspect_ <= ref + 1e-3f || !bound_rt_) return 1;
+    if (!a.pretransformed || tested || aspect_ <= ref + 1e-3f || !bound_rt_ || app::g_hud_width) return 1;
     const Target& t = *bound_rt_;
     if (XStretch(t.gw, t.gh) <= 1) return 1;
-    // the draw's extent across, from register 0's x
-    float lo = 1e30f, hi = -1e30f;
+    float lo, hi;
+    if (!HudExtent(a, lo, hi) || (lo <= 1.0f && hi >= float(t.gw) - 1.0f)) return 1;
+    return ref / aspect_;
+}
+
+// the draw's extent across, from register 0's x; false when there is none
+bool D3D12Backend::HudExtent(const Assembled& a, float& lo, float& hi) {
+    lo = 1e30f, hi = -1e30f;
     auto see = [&](float x) { lo = std::min(lo, x), hi = std::max(hi, x); };
     if (!a.vertices.empty()) {
         uint32_t per = uint32_t(std::popcount(a.regs)) * 4;
@@ -4998,8 +5020,21 @@ float D3D12Backend::HudSqueeze(const State& s, const Assembled& a) const {
             see(x);
         }
     }
-    if (lo > hi || (lo <= 1.0f && hi >= float(t.gw) - 1.0f)) return 1;
-    return ref / aspect_;
+    return lo <= hi;
+}
+
+// app::g_hud_width: the pixels across a pretransformed 2D draw into the screen sized target moves to centre what the
+// title laid out for that width in the wider frame (hud[3]); 0 for none
+float D3D12Backend::HudShift(const State& s, const Assembled& a) const {
+    const uint32_t width = app::g_hud_width;
+    constexpr uint32_t kCmpAlways = 0x207;
+    if (!width || !a.pretransformed || !bound_rt_) return 0;
+    const Target& t = *bound_rt_;
+    if (t.gw != guest_w_ || t.gh != guest_h_ || t.gw <= width) return 0;
+    if (s.rs[kRsZEnable] && SimpleState(s, kMZFunc) != kCmpAlways) return 0;
+    float lo, hi;
+    if (!HudExtent(a, lo, hi) || (lo <= 1.0f && hi >= float(t.gw) - 1.0f)) return 0;
+    return float(t.gw - width) * 0.5f;
 }
 
 // app::g_widen_3d: the factor across for a 3D draw into a screen shaped target, 0 for none (hud[2])

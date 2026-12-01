@@ -344,7 +344,7 @@ void Display(Settings& s) {
     }
     RowCheck("Vertical sync", &s.vsync);
     int aspect = int(std::min<uint32_t>(s.aspect, kAspectCount - 1));
-    const char* aspects[] = {"From the screen's shape", "4:3", "16:9 (widescreen)", "Fill the screen (ultrawide)"};
+    const char* aspects[] = {"From the screen's shape", "4:3", "16:9 (widescreen)", "Fill the screen (ultrawide)", "21:9 (ultrawide, bars on other screens)"};
     if (RowChoice("Aspect ratio", &aspect, aspects, int(kAspectCount),
                   "Applies at the next start (the game reads its TV setting when it boots)."))
         s.aspect = uint32_t(aspect);

@@ -9,6 +9,7 @@
 #include <windows.h>
 
 #include <algorithm>
+#include <cctype>
 #include <cwctype>
 #include <fstream>
 #include <string_view>
@@ -103,8 +104,21 @@ bool FindGame(GameFiles& game) {
         return false;
     };
 
+    // an xbe beside an image and nothing else is only what the build needs: the data is on the image, so D: is the image
+    bool loose_data = isos.empty();
+    if (!assets.empty() && !loose_data)
+        for (auto& e : fs::directory_iterator(assets, ec)) {
+            std::string name = e.path().filename().string();
+            std::transform(name.begin(), name.end(), name.begin(), [](unsigned char c) { return char(std::tolower(c)); });
+            if (name != IMAGE_XBE && std::find(isos.begin(), isos.end(), e.path()) == isos.end()) {
+                loose_data = true;
+                break;
+            }
+        }
+
     std::vector<uint8_t> xbe;
-    if (!assets.empty() && ReadHostFile(assets / IMAGE_XBE, xbe) && consider(assets, std::move(xbe), nullptr)) return true;
+    if (loose_data && !assets.empty() && ReadHostFile(assets / IMAGE_XBE, xbe) && consider(assets, std::move(xbe), nullptr))
+        return true;
     for (const fs::path& iso : isos) {
         auto disc = std::make_unique<kernel::Disc>();
         std::string error;

@@ -215,6 +215,7 @@ bool Widescreen() {
 float Aspect() {
     if (float a = g_aspect; a > 0) return a;
     if (Get().console_look) return 4.0f / 3.0f;
+    if (Get().aspect == 4) return 21.0f / 9.0f;
     if (Get().aspect == 3) {
         Mode m = CachedOutput();
         return m.height ? std::max(16.0f / 9.0f, float(m.width) / float(m.height)) : 16.0f / 9.0f;
@@ -225,7 +226,7 @@ float Aspect() {
 bool FillsScreen() {
     if (Get().console_look) return false;
     if (g_aspect.load() > 0) return g_wide_2d.load();
-    return Get().aspect == 3;
+    return Get().aspect >= 3;
 }
 
 // Render scale is a percent of the console's own resolution, whatever the screen: 100% is the guest's height (480 lines

@@ -31,7 +31,7 @@ struct Settings {
     bool custom_textures = true;     // images in textures\replacement\ beside the exe replace the game's
     bool dump_textures = false;      // each texture once into textures\dumps\ beside the exe
     uint32_t texture_dump_format = 0;  // 0 PNG, 1 DDS
-    uint32_t aspect = 0;             // 0 from the output's shape, 1 4:3, 2 16:9, 3 fill the screen (kAspects)
+    uint32_t aspect = 0;             // 0 from the output's shape, 1 4:3, 2 16:9, 3 fill the screen, 4 21:9 whatever the screen (kAspects)
     uint32_t msaa = 0;               // 0 none, 1 2 3 MSAA 2x 4x 8x on the scene (kMsaa)
     bool fxaa = false;               // FXAA on the finished frame
     bool smaa = false;               // SMAA on the finished frame, in place of FXAA
@@ -81,8 +81,8 @@ float RenderScale(uint32_t guest_height);
 // the output is 3:2 or wider, or the aspect setting asks for 16:9: the console reports a widescreen TV and the frame is
 // shown 16:9, else 4:3 as on a 4:3 TV. A title reads the TV's shape once, at boot.
 bool Widescreen();
-inline constexpr const char* kAspects[] = {"auto", "4:3", "16:9", "screen"};
-inline constexpr uint32_t kAspectCount = 4;
+inline constexpr const char* kAspects[] = {"auto", "4:3", "16:9", "screen", "21:9"};
+inline constexpr uint32_t kAspectCount = 5;
 inline constexpr const char* kMsaa[] = {"off", "msaa2", "msaa4", "msaa8"};
 inline constexpr uint32_t kMsaaCount = 4;
 // A title that picks the shown aspect ratio itself sets this (any thread): width over height of the picture the frame
@@ -100,6 +100,11 @@ inline std::atomic<bool> g_widen_3d{false};
 // keeps the 2D in a centred 4:3 part (needs g_wide_2d or the fill the screen setting), so gauges and text stay in
 // proportion. D3D12 backend only.
 inline std::atomic<bool> g_hud_4x3{false};
+// A title that widens its screen itself (854x480 at 16:9, 1120x480 at 21:9) but lays its 2D out in absolute coordinates
+// for a narrower one sets that width here (640): the renderer moves the 2D of the screen sized target across to the
+// middle of the wider frame. Draws that span the whole width, ones that are depth tested and ones that read the target
+// stay. Replaces the centred part of g_hud_4x3 and g_wide_2d. D3D12 backend only.
+inline std::atomic<uint32_t> g_hud_width{0};
 inline std::atomic<bool> g_native_render{false};  // render at the console's resolution, whatever the render scale
 // g_aspect, else the output's shape when the aspect setting fills the screen (never under 16:9), else 16:9 when
 // Widescreen, else 4:3
@@ -191,6 +196,9 @@ struct GameInfo {
     bool mouse_look = false;
     // the key that saves the frame as a PNG (Windows virtual key; 0 off); a title that uses F12 itself moves it
     uint32_t screenshot_key = 0x7B;  // VK_F12
+    // a swap changes which frame buffer is the back one but leaves each one's memory with its surface, rather than
+    // rotating the memory between the surfaces: for a title that alternates between the two surfaces itself
+    bool swap_frame_buffer_roles = false;
 };
 extern const GameInfo kGame;
 

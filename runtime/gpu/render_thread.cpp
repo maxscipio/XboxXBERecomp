@@ -258,7 +258,12 @@ public:
         }
         return id;
     }
-    bool FencePending(uint32_t fence) override { return fence > done_.load(); }
+    bool FencePending(uint32_t fence) override {
+        // a fence in the batch still being recorded only completes once it is sent, as the console's GPU runs the
+        // push buffer on its own; a title polling it (Demon Stone's frame wait) would never see it done
+        if (fence >= cur_->id && fence > done_.load()) Submit();
+        return fence > done_.load();
+    }
     void WaitFence(uint32_t fence) override { Wait(fence, WaitFor::Fence, "fence"); }
     bool Busy(uint32_t resource) override {
         auto it = last_use_.find(resource);
