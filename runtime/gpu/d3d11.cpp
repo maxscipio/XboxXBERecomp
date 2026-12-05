@@ -1866,8 +1866,9 @@ void D3D11Backend::RenderUi() {
     std::lock_guard lock(app::UiLock());
     ImGui_ImplDX11_NewFrame();
     ImGui_ImplWin32_NewFrame();
+    app::FeedPad();
     ImGui::NewFrame();
-    if (app::kGame.ui) app::kGame.ui(fps_);
+    app::DrawUi(fps_);
     ImGui::Render();
     ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
 }

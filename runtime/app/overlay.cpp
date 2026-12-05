@@ -358,6 +358,12 @@ void Display(Settings& s) {
 }
 
 void Graphics(Settings& s) {
+    const char* renderers[] = {"Direct3D 11", "Direct3D 12", "Vulkan"};
+    int renderer = int(s.renderer);
+    if (RowChoice("Renderer", &renderer, renderers, 3,
+                  "Switches at once. One that fails to start, or loses the GPU, gives way to another. A title with a graphics "
+                  "extension always uses Direct3D 12."))
+        s.renderer = app::Renderer(renderer);
     int percent = int(s.render_scale);
     if (RowSlider("Render scale", &percent, 25, 500, 25, "%",
                   "Percent of the console's own resolution: 100% is 480 lines (640 x 480 at 4:3, 854 x 480 at 16:9, 1120 x 480 "
