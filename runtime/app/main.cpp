@@ -359,6 +359,19 @@ void Pace(uint32_t interval) {
 
 }  // namespace app
 
+namespace {
+
+// relaunched: the previous instance's window (kernel::Relaunch), so this one opens on the same monitor
+RECT StartRect() {
+    RECT r{0, 0, 1280, 720};
+    RECT from{};
+    const wchar_t* p = std::wcsstr(GetCommandLineW(), L" --window ");
+    if (p && swscanf(p + 10, L"%ld,%ld,%ld,%ld", &from.left, &from.top, &from.right, &from.bottom) == 4) r = from;
+    return r;
+}
+
+}  // namespace
+
 int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
     // the exe and the game code it builds target x86-64-v2: an older processor would stop at the first SSE4.2 or
     // POPCNT instruction without a word
@@ -402,8 +415,9 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
     wc.hbrBackground = static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH));
     wc.lpszClassName = app::kGame.name;
     RegisterClassExW(&wc);
-    app::g_hwnd = CreateWindowExW(0, wc.lpszClassName, app::kGame.title, WS_POPUP, 0, 0, 1280, 720,
-                                  nullptr, nullptr, inst, nullptr);
+    RECT start = StartRect();
+    app::g_hwnd = CreateWindowExW(0, wc.lpszClassName, app::kGame.title, WS_POPUP, start.left, start.top,
+                                  start.right - start.left, start.bottom - start.top, nullptr, nullptr, inst, nullptr);
     // mouse look: the mouse's raw movement (WM_INPUT), not the cursor's, which stops at the screen's edge
     if (app::kGame.mouse_look) {
         RAWINPUTDEVICE rid{0x01, 0x02, 0, app::g_hwnd};  // generic desktop, mouse

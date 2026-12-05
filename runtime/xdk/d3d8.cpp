@@ -12,7 +12,9 @@
 #include <atomic>
 #include <cmath>
 #include <chrono>
+#include <cwchar>
 #include <functional>
+#include <iterator>
 #include <map>
 #include <set>
 #include <thread>
@@ -540,18 +542,21 @@ namespace d3d
             }
             if (!g_backend)
             {
-                g_backend = gpu::CreateBackend();
+                app::Renderer renderer = gpu::Renderer(app::Get().renderer);
+                // the threaded backend keeps the size for a renderer swapped in later
+                g_backend = gpu::CreateThreadedBackend(gpu::CreateRenderer(renderer), renderer);
                 if (!g_backend->Init(w, h))
                 {
                     LOGE("d3d: renderer init failed");
+                    wchar_t text[160];
+                    swprintf(text, std::size(text),
+                             L"%hs could not be started. Make sure your graphics card supports it and its driver is up to "
+                             L"date.",
+                             app::RendererName(renderer));
                     // no owner window: this runs on the title's thread and the window may already be fullscreen over the box
-                    MessageBoxW(nullptr,
-                                L"The graphics backend could not be started. Make sure your graphics card supports Vulkan 1.3 "
-                                L"(or Direct3D 12 with XBE_BACKEND=d3d12) and its driver is up to date.",
-                                app::kGame.short_title, MB_ICONERROR | MB_TOPMOST);
+                    MessageBoxW(nullptr, text, app::kGame.short_title, MB_ICONERROR | MB_TOPMOST);
                     kernel::Shutdown(1);
                 }
-                g_backend = gpu::CreateThreadedBackend(std::move(g_backend));
             }
             g_state.viewport = {0, 0, w, h, 0.0f, 1.0f};
             SetDev(kDevRenderTarget, g_buffers[1]);

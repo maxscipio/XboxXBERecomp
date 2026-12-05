@@ -1,6 +1,8 @@
 # Xbox XBE Recomp
 
-A tool for creating unofficial native PC ports of original Xbox games. Games are statically recompiled from their x86 XBE into native 64 bit Windows executables. The game's x86 code is translated to C++ ahead of time. The Xbox kernel and the XDK libraries (Direct3D 8, DirectSound, XAPI, XNet) are implemented at the API level on Windows. Everything is drawn with a native Direct3D 12 renderer and played through XAudio2.
+A tool for creating unofficial native PC ports of original Xbox games. Games are statically recompiled from their x86 XBE into native 64 bit Windows executables. The game's x86 code is translated to C++ ahead of time. The Xbox kernel and the XDK libraries (Direct3D 8, DirectSound, XAPI, XNet) are implemented at the API level on Windows. Everything is drawn with a native Direct3D 12, Direct3D 11 or Vulkan renderer and played through XAudio2.
+
+For Xbox 360 games, see [Xbox 360 XEX Recomp](https://github.com/TGP482/Xbox360XEX-Recomp).
 
 This tool was originally created for porting [Tom Clancy's Splinter Cell: Double Agent](https://github.com/TGP482/SCDoubleAgent-XBERecomp) and was later used to port:
 - [BLACK](https://github.com/TGP482/BLACK-XBERecomp)
@@ -62,7 +64,7 @@ A new XDK build needs `xdk/<build>/layout.toml` and signatures made from titles 
 
 ### Graphics
 - **Direct3D 8** - Implements Direct3D 8 as the XDK does it, including immediate mode draws, palettes, gamma ramps and Direct3D code built into the game.
-- **Native Direct3D 12 Renderer** - Translates the Xbox's vertex programs, pixel combiners and fixed function pipeline to HLSL, with rendering on its own thread.
+- **Native Direct3D 12, Direct3D 11 and Vulkan Renderers** - Translates the Xbox's vertex programs, pixel combiners and fixed function pipeline to HLSL, with rendering on its own thread. The `renderer` setting picks one and switches it while the game runs. By default it is the best one for the PC, and one that fails falls back to the others.
 - **Render scale (reference assumption)** - `render_scale` in the settings file, a slider in F1: a percent of the console's own resolution, never of the screen's. **100% is the console's 480 lines, 640 x 480 at 4:3, 854 x 480 at 16:9 and 1120 x 480 at 21:9** (the width is the aspect times the lines); 225% is 1080 lines, 450% is 2160. The aspect setting picks the shape and the render scale how much the frame is oversampled or downsampled on its way to the screen. A title that draws at another height has 100% at its own. Default 200%. Old settings files with `render_percent` (a percent of the screen's height) are ignored.
 - **Ultrawide** - The aspect setting "screen" shows the frame at the screen's shape (D3D12): screen shaped targets get more pixels across than down, and 2D drawn without a depth test that does not span the frame is squeezed into a centred 16:9 part. The game widens its own 3D views; a title that sets `app::g_aspect` picks its shape itself and is left alone. The rule for a port (game size 854 x 480 at 16:9 and 1120 x 480 at 21:9, then the render scale and the stretch) is in [docs/widescreen.md](docs/widescreen.md).
 - **MSAA** - 2x, 4x or 8x (F1 settings or `msaa` in the settings file; D3D12): screen sized colour and depth targets draw through multisampled twins that are resolved before anything else reads them. Off for a title with a `gpu::Extension`, which does its own anti-aliasing.
