@@ -219,10 +219,14 @@ namespace d3d
         }
         std::recursive_mutex g_lock;
 
-        // every write to g_state.simple goes through here or marks it
+        // every write to g_state.simple goes through here or marks it; a value it already holds is not marked, so the
+        // backend does not compare its piece again
         void SetSimple(uint32_t method, uint32_t v)
         {
-            g_state.simple[method >> 2] = v;
+            uint32_t &slot = g_state.simple[method >> 2];
+            if (slot == v)
+                return;
+            slot = v;
             gpu::MarkSimple(method >> 2);
         }
 
@@ -347,17 +351,52 @@ namespace d3d
         decltype(gpu::State::rs) g_flushed_rs{};
         bool g_rec_open = false; // a recording has put its first entry: the targets it began with
 
+        // The host render states SyncDeferred reads from the title's table and where, worked out at compile time so a draw
+        // does no numbering lookups.
+        struct SyncedStates
+        {
+            std::array<uint16_t, gpu::kRsMax> host{};
+            std::array<uint32_t, gpu::kRsMax> offset{}; // bytes into D3D_RenderState
+            uint32_t count = 0;
+        };
+        constexpr SyncedStates MakeSyncedStates()
+        {
+            SyncedStates m;
+            auto add = [&](uint32_t host)
+            {
+                if (uint32_t slot = GuestSlot(host); slot != kNoState)
+                {
+                    m.host[m.count] = uint16_t(host);
+                    m.offset[m.count++] = slot * 4;
+                }
+            };
+            for (uint32_t host = gpu::kRsDeferredFirst; host < gpu::kRsComplexFirst; host++)
+                add(host);
+            // XDK 5659 inlines SetRenderState(D3DRS_TEXTUREFACTOR, val) directly into D3D_RenderState
+            add(gpu::kRsTextureFactor);
+            return m;
+        }
+        constexpr SyncedStates kSyncedStates = MakeSyncedStates();
+
+        // bytes of each texture stage state from the start of its stage in D3D_DeferredTextureState
+        constexpr std::array<uint32_t, gpu::kTssBumpEnvMat00> MakeStageOffsets()
+        {
+            std::array<uint32_t, gpu::kTssBumpEnvMat00> o{};
+            for (uint32_t i = 0; i < o.size(); i++)
+                o[i] = kNumbering.tss[i] * 4;
+            return o;
+        }
+        constexpr auto kStageOffsets = MakeStageOffsets();
+
         void SyncDeferred()
         {
-            for (uint32_t host = gpu::kRsDeferredFirst; host < gpu::kRsComplexFirst; host++)
-                if (uint32_t slot = GuestSlot(host); slot != kNoState)
-                    g_state.rs[host] = R32(kRenderState + slot * 4);
-            // XDK 5659 inlines SetRenderState(D3DRS_TEXTUREFACTOR, val) directly into D3D_RenderState
-            if (uint32_t slot = GuestSlot(gpu::kRsTextureFactor); slot != kNoState)
-                g_state.rs[gpu::kRsTextureFactor] = R32(kRenderState + slot * 4);
-            for (int s = 0; s < 4; s++)
-                for (uint32_t i = 0; i < gpu::kTssBumpEnvMat00; i++)
-                    g_state.tss[s][i] = R32(kTextureState + (s * kStageStates + kNumbering.tss[i]) * 4);
+            const uint8_t *rs = static_cast<const uint8_t *>(HostPtr(kRenderState));
+            for (uint32_t i = 0; i < kSyncedStates.count; i++)
+                std::memcpy(&g_state.rs[kSyncedStates.host[i]], rs + kSyncedStates.offset[i], 4);
+            const uint8_t *tss = static_cast<const uint8_t *>(HostPtr(kTextureState));
+            for (uint32_t s = 0; s < 4; s++, tss += kStageStates * 4)
+                for (uint32_t i = 0; i < kStageOffsets.size(); i++)
+                    std::memcpy(&g_state.tss[s][i], tss + kStageOffsets[i], 4);
             if (!(Dev(XDK_CDevice_Flags) & kRecordingFlag))
                 g_flushed_rs = g_state.rs;
         }
@@ -2031,8 +2070,20 @@ HLE_STDCALL(D3DDevice_SetPixelShaderConstant, 3)
     uint32_t reg = a[0], src = a[1], n = a[2];
     for (uint32_t i = 0; i < n && reg + i < 16; i++)
         std::memcpy(g_state.psc[reg + i].data(), HostPtr(src + i * 16), 16);
+    // ApplyPixelConstants writes only the combiner constant registers: mark those that changed
+    constexpr uint32_t kConstantRegs = 8 + 8 + 2;
+    std::array<uint32_t, kConstantRegs> before;
+    auto constant_reg = [](uint32_t i) -> uint32_t
+    {
+        return i < 8 ? (gpu::kMPsConstant0 >> 2) + i : i < 16 ? (gpu::kMPsConstant1 >> 2) + i - 8
+                                                              : (i == 16 ? gpu::kMPsFinalConstant0 : gpu::kMPsFinalConstant1) >> 2;
+    };
+    for (uint32_t i = 0; i < kConstantRegs; i++)
+        before[i] = g_state.simple[constant_reg(i)];
     gpu::ApplyPixelConstants(g_state, reg, n);
-    gpu::MarkAllSimple(); // it writes the combiner constants into simple
+    for (uint32_t i = 0; i < kConstantRegs; i++)
+        if (g_state.simple[constant_reg(i)] != before[i])
+            gpu::MarkSimple(constant_reg(i));
     return 0;
 }
 
@@ -2160,7 +2211,8 @@ namespace
         d.psc = g_state.psc;
         {
             size_t n = 0;
-            ForEachCombinerReg([&](uint32_t r) { d.combiner[n++] = g_state.simple[r]; });
+            ForEachCombinerReg([&](uint32_t r)
+                               { d.combiner[n++] = g_state.simple[r]; });
         }
         d.vattr = g_state.vattr;
         d.vattr_set = g_state.vattr_set;
@@ -2263,7 +2315,26 @@ namespace
         }
         SyncDeferred(); // the states the title set for this run
         g_run_rs.insert(g_run_rs.end(), d.rs.begin(), d.rs.end());
-        gpu::State s = g_state;
+        // The draw's recorded states go over g_state for the call and come back after, instead of a copy of all of g_state
+        // (its transforms alone are 32 KB). The backend reads the state before Draw returns.
+        gpu::State &s = g_state;
+        const auto saved_streams = s.streams;
+        const auto saved_vs = s.vs;
+        const auto saved_ps = s.ps;
+        const auto saved_vs_handle = s.vs_handle;
+        const auto saved_index_buffer = s.index_buffer, saved_index_data = s.index_data, saved_base_vertex = s.base_vertex;
+        const auto saved_tss = s.tss;
+        const auto saved_rs = s.rs;
+        const auto saved_textures = s.textures;
+        const auto saved_palettes = s.palettes;
+        const auto saved_material = s.material;
+        const auto saved_lights = s.lights;
+        const auto saved_light_enable = s.light_enable;
+        const auto saved_psc = s.psc;
+        const auto saved_vattr = s.vattr;
+        const auto saved_vattr_set = s.vattr_set;
+        std::array<uint32_t, kCombinerRegCount> saved_combiner;
+
         s.streams = d.streams;
         s.vs = d.vs;
         s.ps = d.ps;
@@ -2295,16 +2366,56 @@ namespace
         s.light_enable = d.light_enable;
         s.psc = d.psc;
         {
+            // the combiner registers are the only part of simple that differs: mark just those, here and on the way back
             size_t n = 0;
-            ForEachCombinerReg([&](uint32_t r) { s.simple[r] = d.combiner[n++]; });
+            ForEachCombinerReg(
+                [&](uint32_t r)
+                {
+                    saved_combiner[n] = s.simple[r];
+                    if (s.simple[r] != d.combiner[n])
+                    {
+                        s.simple[r] = d.combiner[n];
+                        gpu::MarkSimple(r);
+                    }
+                    n++;
+                });
         }
         s.vattr = d.vattr;
         s.vattr_set = d.vattr_set;
         if (!d.up_vertices.empty())
             s.streams[0] = {UpVertices(d.up_vertices.data(), uint32_t(d.up_vertices.size())), d.up_stride};
-        gpu::MarkAllSimple(); // the registers differ from the last state sent
         g_backend->Draw(s, d.prim, d.start, d.count, d.indices.empty() ? nullptr : d.indices.data());
-        gpu::MarkAllSimple(); // and g_state's differ from this draw's
+
+        s.streams = saved_streams;
+        s.vs = saved_vs;
+        s.ps = saved_ps;
+        s.vs_handle = saved_vs_handle;
+        s.index_buffer = saved_index_buffer;
+        s.index_data = saved_index_data;
+        s.base_vertex = saved_base_vertex;
+        s.tss = saved_tss;
+        s.rs = saved_rs;
+        s.textures = saved_textures;
+        s.palettes = saved_palettes;
+        s.material = saved_material;
+        s.lights = saved_lights;
+        s.light_enable = saved_light_enable;
+        s.psc = saved_psc;
+        s.vattr = saved_vattr;
+        s.vattr_set = saved_vattr_set;
+        {
+            size_t n = 0;
+            ForEachCombinerReg(
+                [&](uint32_t r)
+                {
+                    if (s.simple[r] != saved_combiner[n])
+                    {
+                        s.simple[r] = saved_combiner[n];
+                        gpu::MarkSimple(r);
+                    }
+                    n++;
+                });
+        }
     }
 } // namespace
 

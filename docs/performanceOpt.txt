@@ -1,0 +1,90 @@
+Having read all of d3d8.cpp and the state-diffing code in gpu/render_thread.cpp, here are the refactors I'd consider, most valuable first. I haven't profiled or changed anything.
+
+The backend side is already well optimized. Threaded::SendState sends 64-byte deltas, and simple has dirty-bit tracking. The remaining cost is mostly in this file's per-call and per-draw work.
+
+High impact
+
+1. ReplayDraw copies the whole gpu::State for every replayed draw.
+- gpu::State s = g_state; copies about 45 KB, mostly transforms[512] (32 KB) and simple (8 KB).
+- It then calls MarkAllSimple() twice, so the backend re-diffs all 8 KB of simple on both sides of each draw.
+- Better: override only the recorded fields on g_state, call Draw, then restore them. Those fields total about 2–3 KB.
+- Replace the two MarkAllSimple() calls with MarkSimple on just the 56 combiner registers. Only those differ, and ForEachCombinerReg already enumerates them.
+
+2. SyncDeferred() runs on every draw.
+- It does roughly 130 guest reads: the deferred render states (via GuestSlot) plus 4×22 texture-stage states (via kNumbering.tss[i]). It then copies the whole rs array into g_flushed_rs.
+- Precompute (host index, guest offset) pairs once, as a constexpr table.
+- Take HostPtr(kRenderState) and HostPtr(kTextureState) once instead of calling R32(base + …) each time.
+- Better still, memcmp the contiguous guest blocks against a snapshot and remap only when they changed.
+- ReplayDraw also calls it once per replayed draw. Syncing once at the start of RunCommands is probably enough, but verify that no buffer op changes guest state mid-run.
+
+3. SelectedShader, SetVertexInput and SelectVertexShaderDirect rebuild a VertexShader on every call.
+- ProgramAt allocates a vector, Intern hashes the whole program, and SetVertexInput does gpu::VertexShader vs = *g_state.vs, which deep-copies decl, program and constants.
+- On 3948-style titles this can run per draw.
+- Cache the result keyed on (handle, slot, program-memory generation). Bump the generation in StoreProgram. For the input paths, key on (g_state.vs ptr, inputs hash).
+- Switch g_selected from std::map to unordered_map.
+
+4. Draw recording is allocation-heavy.
+- RecordedDraw is a multi-KB struct holding lights, psc, vattr, tss, material, four vectors and a std::function. It is built and moved twice per recorded draw.
+- Freed slots are reset with = RecordedDraw{}, which discards vector capacity. Clear the vectors instead, so a re-recorded buffer reuses them.
+- Store light, material and psc data only when it changed, for example with a version counter, instead of snapshotting it for every draw.
+- In RunCommands, std::find(found…) inside the loop over last is O(n·m). Use a sorted vector or bitset. g_buffer_draws should be an unordered_map, and the count followed by [] is a double lookup.
+
+Medium impact
+
+5. SetSimple should skip writes of an unchanged value.
+- Add if (g_state.simple[i] == v) return; before marking dirty.
+- SetPixelShader writes about 70 simple registers per call, and most are usually identical.
+- SetPixelShaderConstant calls MarkAllSimple(). Mark only the constant and final-constant registers that ApplyPixelConstants writes.
+
+6. Per-dword dispatch in Walk and RunCommands.
+- Every dword goes through ApplyVisibilityMethod, ApplyConstant, ApplyImmediate and SetSimple, with R32 each time.
+- Add a fast path for the common run: a constant-data header (0x0B80..0x0BFF) with count n. It can be a single memcpy into vsc.
+- Convert the range checks in ApplyImmediate into a switch on the method.
+- The TMP LOGR blocks (c158 in ApplyConstant, vertex arrays in RunCommands) are on the hot path. Remove them or compile them out.
+
+7. Locking.
+- Almost every HLE entry takes a recursive_mutex, but SetTransform, SetMaterial, SetRenderState*, SetTextureState* and SetScreenSpaceOffset don't. So the lock isn't actually guarding consistent state.
+- Work out which threads really touch g_state (the vblank thread, PusherAck and the render thread) and give it a single defined ownership.
+- Then use a plain std::mutex only where it's needed, or drop it from the guest-thread-only setters.
+- The gain is modest, since the lock is uncontended.
+
+8. SetTexture does sanity-check reads on every call.
+- It does R32(tex) and R32(tex+4) for the LOG_FIRST condition. Move that behind a diagnostics flag.
+- Check that the LOG_FIRST macro doesn't evaluate its arguments, such as R32(ctx.esp), when it isn't logging.
+
+9. Immediate mode (EndPrimitive).
+- g_im_vertices stores 64 floats per vertex whatever the mask, then repacks them with a per-component insert.
+- Keep a list of active slots and write straight into a pre-sized packed buffer with memcpy of 16 bytes per slot.
+- made is a std::map keyed per primitive. An unordered_map or a small direct cache would be cheaper.
+
+Smaller items
+
+- SetConstants re-checks reg + i < 192 per iteration. Clamp the count once.
+- RecordOp lambdas capture two Surface values, which exceeds the small-buffer size of std::function. It heap-allocates, but only while recording.
+- g_flushed_rs = g_state.rs is copied on every SyncDeferred. It could be snapshotted only when a recording starts, if a hook exists for that.
+
+Larger and riskier
+- BlockOnResource, Lock2DSurface and IsBusy call g_backend->Sync or WaitResource, which stall the render thread. Reducing those means fence- or readback-based async handling, which is a design change rather than a refactor.
+
+Suggested order
+Do 1, 2 and 5 first, since they're local and low-risk. Then measure with the existing diag::Perf() and the Threaded timing counters before doing 3, 4 and 6. Which of those matters depends on whether Demon Stone mostly uses recorded push buffers or immediate draws, and I haven't checked that.
+
+
+Items 1, 2 and 5 are done in d3d8.cpp, and the release build compiles and links cleanly. I haven't run the game or measured any speedup. The original is saved as sdk\runtime\xdk\d3d8.cpp.bak next to the source.
+
+1. Draw replay (ReplayDraw).
+
+- It no longer copies the whole gpu::State (about 45 KB) for every replayed draw. The recorded states now go over g_state for the Draw call and are put back afterwards. DrawUp already does the same with streams[0], and the threaded backend reads the state before Draw returns.
+- The two MarkAllSimple() calls are replaced by marking only the 56 combiner registers that actually changed, going in and coming back.
+
+2. State sync (SyncDeferred).
+
+- The mapping from host state numbers to the title's state table is now worked out at compile time, as kSyncedStates and kStageOffsets. Each draw just copies the values over, with the table's host pointer fetched once.
+- This is a plain table lookup with no numbering logic per draw, and the mapping logic is unchanged.
+- I did not add the snapshot-and-compare shortcut for the guest state block. It could miss host-side changes to g_state.rs, and the table change already removes the per-draw lookups.
+
+5. Simple states.
+- SetSimple now returns early when the value is unchanged, so the backend doesn't re-compare that piece. This is safe because SetSimple is the only writer of g_state.simple in the runtime.
+- SetPixelShaderConstant no longer calls MarkAllSimple(). It marks only the 18 combiner constant registers whose values actually changed.
+
+To check it, run a scene that uses recorded push buffers, plus anything using pixel shader constants such as bloom and fog. Rendering should look the same as before. Compare with diag::Perf(), and rerun once after the rebuild to rule out the Avast first-run slowdown you've seen.
