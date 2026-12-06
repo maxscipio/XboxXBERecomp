@@ -1,5 +1,6 @@
-# XDK 4831 library data layouts the runtime reads or writes. Each value is proven by the default.xbe
-# (007: NightFire) code at the address given; Driving.xbe (same 4831 libraries) matches.
+# XDK 4928 library data layouts the runtime reads or writes. Identical to 4831 and verified against the
+# 4928 disassembly. Each value is proven by the default.xbe (007: NightFire, XDK 4831) code at the address
+# given; Driving.xbe (same 4831 libraries) matches.
 [layout]
 # D3D8 CDevice, the static device D3D__pDevice points at; its miniport is at +0x23C0 (the device init 0x105B5F)
 CDevice_Push              = 0x0    # D3DDevice_SetTexture 0x103F02 reads it, compares with +4, calls MakeSpace 0x106910
