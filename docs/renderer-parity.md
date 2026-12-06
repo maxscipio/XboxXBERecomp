@@ -32,5 +32,4 @@ Either port each, or have the F1 rows (`Graphics()` in `runtime/app/overlay.cpp`
 
 ## Also
 
-- [ ] Remove the `LOGR("TMP apply c158...")` line in `runtime/xdk/d3d8.cpp` (around line 2675); it floods the log.
 - [ ] Update `gun-recomp`'s `src/common/graphics.cpp` from `render_percent` to `render_scale`.

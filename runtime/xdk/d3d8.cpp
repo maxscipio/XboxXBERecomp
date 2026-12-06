@@ -2668,12 +2668,14 @@ namespace d3d
                 return false;
             if (g_constant_register < kConstantRegisters)
             {
+#ifdef XBE_D3D8_TRACE_PUSH
                 if (g_constant_register == 158)
-                { // TMP
+                {
                     static int n = 0;
                     if (n++ < 80)
-                        LOGR("TMP apply c158[%u] = %08X (%g)", g_constant_component, v, *reinterpret_cast<float *>(&v));
+                        LOGR("apply c158[%u] = %08X (%g)", g_constant_component, v, *reinterpret_cast<float *>(&v));
                 }
+#endif
                 std::memcpy(&g_state.vsc[g_constant_register][g_constant_component], &v, 4);
             }
             if (++g_constant_component == 4)
@@ -2814,11 +2816,11 @@ static void RunCommands(uint32_t begin, uint32_t end)
             }
             else if ((m >= kArrayOffsets && m < kArrayFormatsEnd) || (m >= kArrayDraws && m < kInlineArray))
             {
-                {
-                    static int nv = 0;
-                    if (nv++ < 20)
-                        LOGR("TMP pushed commands draw from vertex arrays (method %04X)", m);
-                }
+#ifdef XBE_D3D8_TRACE_PUSH
+                static int nv = 0;
+                if (nv++ < 20)
+                    LOGR("pushed commands draw from vertex arrays (method %04X)", m);
+#endif
             }
             else if (!ApplyConstant(m, v) && !ApplyImmediate(m, v) && m >> 2 < g_state.simple.size())
             {

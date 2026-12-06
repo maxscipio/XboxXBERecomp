@@ -398,6 +398,7 @@ struct Tex {
     const Tex* swap = nullptr;  // the texture pack's image drawn in its place
     uint64_t pack_key = 0;      // its pack image is still loading
     uint32_t pack_gen = 0;      // texturedumper::Generation the key was taken at, 0 after new bytes
+    bool cpu_write = false;     // in CPU-visible memory, made in the shader resource state (UMA)
 };
 
 // Shrink's settings past the source and the size
@@ -547,6 +548,10 @@ private:
     void UploadTexture(Tex& tx, const TextureDesc& d, const FormatInfo& fi, const uint8_t* p, const uint32_t* colours,
                        bool same);
     void UploadTextureLevel(Tex& tx, uint32_t f, uint32_t l, const std::vector<uint8_t>& px, uint32_t pitch);
+    // UMA: a texture the CPU writes where the GPU reads it, no ring and no copy (docs/d3d12-uma.md)
+    bool CreateCpuTexture(const D3D12_RESOURCE_DESC& td, ComPtr<ID3D12Resource>& out);
+    bool WriteSubresource(ID3D12Resource* res, uint32_t sub, const uint8_t* src, size_t size, uint32_t pitch);
+    D3D12_HEAP_PROPERTIES UploadHeap() const;
     void LatchPackKey(Tex& tx, const TextureDesc& d, const FormatInfo& fi, const uint32_t* colours);
     void LatchPackImage(Tex& tx);
     void CreatePackTexture(Tex& r, const texturedumper::Image& img);
@@ -868,6 +873,8 @@ private:
     std::vector<Query> counted_;  // since the last ClearReport
     std::deque<Report> reports_;
     bool tearing_ = false;
+    bool uma_ = false;       // built with XBE_D3D12_UMA and the adapter shares memory with the CPU
+    bool coherent_ = false;  // built with XBE_D3D12_CACHE_COHERENT and the GPU snoops CPU caches
     uint64_t presents_ = 0;
     double fps_ = 0;
     std::chrono::steady_clock::time_point fps_t_ = std::chrono::steady_clock::now();
@@ -1056,6 +1063,17 @@ bool D3D12Backend::CreateDevice() {
     if (SUCCEEDED(factory_.As(&f5))) f5->CheckFeatureSupport(DXGI_FEATURE_PRESENT_ALLOW_TEARING, &tear, sizeof(tear));
     tearing_ = tear;
     LOGI("d3d12: tearing %s", tearing_ ? "supported" : "not supported");
+    D3D12_FEATURE_DATA_ARCHITECTURE1 arch{};
+    if (SUCCEEDED(dev_->CheckFeatureSupport(D3D12_FEATURE_ARCHITECTURE1, &arch, sizeof(arch)))) {
+#ifdef XBE_D3D12_UMA
+        uma_ = arch.UMA;
+#endif
+#ifdef XBE_D3D12_CACHE_COHERENT
+        coherent_ = arch.CacheCoherentUMA;
+#endif
+        LOGR("d3d12: uma %d, cache coherent %d; texture writes in place %s, write-back upload ring %s", int(arch.UMA),
+             int(arch.CacheCoherentUMA), uma_ ? "on" : "off", coherent_ ? "on" : "off");
+    }
     return true;
 }
 
@@ -1148,7 +1166,7 @@ bool D3D12Backend::CreateRootSignature() {
 void D3D12Backend::CreateFrames() {
     for (auto& f : frames_) {
         dev_->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&f.alloc));
-        D3D12_HEAP_PROPERTIES hp{D3D12_HEAP_TYPE_UPLOAD};
+        D3D12_HEAP_PROPERTIES hp = UploadHeap();
         D3D12_RESOURCE_DESC bd = BufferDesc(kUploadSize);
         dev_->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
                                       IID_PPV_ARGS(&f.upload));
@@ -1244,7 +1262,7 @@ D3D12Backend::Alloc D3D12Backend::Upload(uint64_t size, uint64_t align) {
     // too big for the ring: a buffer of its own, released with the frame
     g_perf.overflow++;
     ComPtr<ID3D12Resource> r;
-    D3D12_HEAP_PROPERTIES hp{D3D12_HEAP_TYPE_UPLOAD};
+    D3D12_HEAP_PROPERTIES hp = UploadHeap();
     constexpr uint64_t kOwnAlign = 0x10000;  // a committed buffer's size granularity
     D3D12_RESOURCE_DESC bd = BufferDesc((size + kOwnAlign - 1) & ~(kOwnAlign - 1));
     HRESULT hr = dev_->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_GENERIC_READ,
@@ -1576,6 +1594,10 @@ ComPtr<ID3D12Resource> D3D12Backend::CreatePixelTexture(const std::vector<uint8_
     ComPtr<ID3D12Resource> tex;
     D3D12_HEAP_PROPERTIES hp{D3D12_HEAP_TYPE_DEFAULT};
     D3D12_RESOURCE_DESC td = Texture2DDesc(DXGI_FORMAT_B8G8R8A8_UNORM, w, h);
+    if (CreateCpuTexture(td, tex)) {
+        if (WriteSubresource(tex.Get(), 0, px.data(), px.size(), pitch)) return tex;
+        tex = nullptr;
+    }
     HRESULT hr = dev_->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &td, D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
                                                IID_PPV_ARGS(&tex));
     if (FAILED(hr)) {
@@ -2295,6 +2317,53 @@ bool SameTexture(const Tex& tx, const TextureDesc& d) {
            tx.d.depth == d.depth && tx.d.levels == d.levels && tx.d.cube == d.cube && tx.d.pitch == d.pitch;
 }
 
+// the ring's heap: write-back CPU memory when the GPU snoops the CPU caches, else the write-combined upload heap
+D3D12_HEAP_PROPERTIES D3D12Backend::UploadHeap() const {
+    D3D12_HEAP_PROPERTIES hp{D3D12_HEAP_TYPE_UPLOAD};
+    if (coherent_) {
+        hp.Type = D3D12_HEAP_TYPE_CUSTOM;
+        hp.CPUPageProperty = D3D12_CPU_PAGE_PROPERTY_WRITE_BACK;
+        hp.MemoryPoolPreference = D3D12_MEMORY_POOL_L0;
+    }
+    return hp;
+}
+
+// a texture in the shared memory, left in the shader resource state; false off UMA or when it is not made
+bool D3D12Backend::CreateCpuTexture(const D3D12_RESOURCE_DESC& td, ComPtr<ID3D12Resource>& out) {
+    if (!uma_) return false;
+    D3D12_HEAP_PROPERTIES hp{D3D12_HEAP_TYPE_CUSTOM};
+    hp.CPUPageProperty = coherent_ ? D3D12_CPU_PAGE_PROPERTY_WRITE_BACK : D3D12_CPU_PAGE_PROPERTY_WRITE_COMBINE;
+    hp.MemoryPoolPreference = D3D12_MEMORY_POOL_L0;
+    return SUCCEEDED(dev_->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &td,
+                                                   D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, nullptr,
+                                                   IID_PPV_ARGS(&out)));
+}
+
+// one subresource of a CreateCpuTexture texture the GPU has not used yet, rows pitch apart; a source short of rows
+// is padded with zeroes, as UploadTextureLevel does
+bool D3D12Backend::WriteSubresource(ID3D12Resource* res, uint32_t sub, const uint8_t* src, size_t size,
+                                    uint32_t pitch) {
+    D3D12_RESOURCE_DESC rd = res->GetDesc();
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp;
+    UINT rows;
+    UINT64 row_size;
+    UINT64 bytes;
+    dev_->GetCopyableFootprints(&rd, sub, 1, 0, &fp, &rows, &row_size, &bytes);
+    const uint32_t slices = std::max(fp.Footprint.Depth, 1u);
+    const size_t src_rows = pitch ? size / pitch / slices : 0;
+    if (pitch >= row_size && src_rows >= rows) {
+        return SUCCEEDED(res->WriteToSubresource(sub, nullptr, src, pitch, UINT(size_t(pitch) * src_rows)));
+    }
+    std::vector<uint8_t> padded(size_t(row_size) * rows * slices);
+    for (uint32_t z = 0; z < slices; z++) {
+        for (uint32_t y = 0; y < std::min<size_t>(rows, src_rows); y++) {
+            std::memcpy(&padded[(size_t(z) * rows + y) * row_size], src + (size_t(z) * src_rows + y) * pitch,
+                        std::min<size_t>(pitch, row_size));
+        }
+    }
+    return SUCCEEDED(res->WriteToSubresource(sub, nullptr, padded.data(), UINT(row_size), UINT(row_size * rows)));
+}
+
 // false when the texture could not be made, its entry dropped
 bool D3D12Backend::CreateTexture(Tex& tx, const TextureDesc& d, const FormatInfo& fi, uint64_t key) {
     g_perf.newtex++;
@@ -2320,8 +2389,10 @@ bool D3D12Backend::CreateTexture(Tex& tx, const TextureDesc& d, const FormatInfo
     td.MipLevels = UINT16(tx.levels);
     td.Format = tx.fmt;
     td.SampleDesc.Count = 1;
-    if (FAILED(dev_->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &td, D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
-                                             IID_PPV_ARGS(&tx.res)))) {
+    tx.cpu_write = CreateCpuTexture(td, tx.res);
+    if (!tx.cpu_write && FAILED(dev_->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &td,
+                                                              D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                                              IID_PPV_ARGS(&tx.res)))) {
         textures_.erase(key);
         return false;
     }
@@ -2366,8 +2437,12 @@ void D3D12Backend::UploadTextureLevel(Tex& tx, uint32_t f, uint32_t l, const std
 
 void D3D12Backend::UploadTexture(Tex& tx, const TextureDesc& d, const FormatInfo& fi, const uint8_t* p,
                                  const uint32_t* colours, bool same) {
-    D3D12_RESOURCE_STATES st = same ? D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE : D3D12_RESOURCE_STATE_COPY_DEST;
-    Transition(tx.res.Get(), st, D3D12_RESOURCE_STATE_COPY_DEST);
+    // a texture just made in shared memory is written in place: the GPU has not used it, and it is already in the
+    // shader resource state. One that fails a write goes the copy way from there.
+    bool direct = !same && tx.cpu_write;
+    D3D12_RESOURCE_STATES st = same || direct ? D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE
+                                              : D3D12_RESOURCE_STATE_COPY_DEST;
+    if (!direct) Transition(tx.res.Get(), st, D3D12_RESOURCE_STATE_COPY_DEST);
     uint32_t faces = d.cube ? 6 : 1;
     std::vector<uint8_t> px;
     for (uint32_t f = 0; f < faces; f++) {
@@ -2375,10 +2450,14 @@ void D3D12Backend::UploadTexture(Tex& tx, const TextureDesc& d, const FormatInfo
             uint32_t pitch;
             DecodeLevel(d, l, f, p, colours, px, pitch);
             if (ext_) ext_->Decoded(d, fi, f, l, px, pitch, tx.flags);
-            UploadTextureLevel(tx, f, l, px, pitch);
+            if (direct && !WriteSubresource(tx.res.Get(), f * tx.levels + l, px.data(), px.size(), pitch)) {
+                direct = false;
+                Transition(tx.res.Get(), st, D3D12_RESOURCE_STATE_COPY_DEST);
+            }
+            if (!direct) UploadTextureLevel(tx, f, l, px, pitch);
         }
     }
-    Transition(tx.res.Get(), st, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+    if (!direct) Transition(tx.res.Get(), st, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
 }
 
 void FillTextureView(const Tex& tx, const TextureDesc& d, D3D12_SHADER_RESOURCE_VIEW_DESC& sv) {
@@ -2473,6 +2552,16 @@ void D3D12Backend::CreatePackTexture(Tex& r, const texturedumper::Image& img) {
     D3D12_HEAP_PROPERTIES hp{D3D12_HEAP_TYPE_DEFAULT};
     D3D12_RESOURCE_DESC td = Texture2DDesc(r.fmt, img.width, img.height);
     td.MipLevels = UINT16(r.levels);
+    // all levels in place when they can be, the copy path otherwise
+    if (CreateCpuTexture(td, r.res)) {
+        bool written = true;
+        for (uint32_t l = 0; l < r.levels && written; l++) {
+            const auto& lv = img.levels[l];
+            written = WriteSubresource(r.res.Get(), l, lv.px.data(), lv.px.size(), lv.pitch);
+        }
+        if (written) return;
+        r.res = nullptr;
+    }
     if (FAILED(dev_->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &td, D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
                                              IID_PPV_ARGS(&r.res)))) {
         LOGE("texture pack: a %ux%u image could not be made", img.width, img.height);
@@ -3507,6 +3596,10 @@ ComPtr<ID3D12Resource> D3D12Backend::SmaaLookup(DXGI_FORMAT fmt, uint32_t w, uin
     D3D12_HEAP_PROPERTIES hp{D3D12_HEAP_TYPE_DEFAULT};
     D3D12_RESOURCE_DESC td = Texture2DDesc(fmt, w, h);
     ComPtr<ID3D12Resource> tex;
+    if (CreateCpuTexture(td, tex)) {
+        if (WriteSubresource(tex.Get(), 0, bytes, size_t(row) * h, row)) return tex;
+        tex = nullptr;
+    }
     if (FAILED(dev_->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &td, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&tex)))) return nullptr;
     const uint32_t pitch = (row + D3D12_TEXTURE_DATA_PITCH_ALIGNMENT - 1) & ~(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT - 1);
     Alloc a = Upload(uint64_t(pitch) * h + D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT, D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT);

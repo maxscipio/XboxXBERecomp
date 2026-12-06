@@ -40,7 +40,7 @@ Medium impact
 - Every dword goes through ApplyVisibilityMethod, ApplyConstant, ApplyImmediate and SetSimple, with R32 each time.
 - Add a fast path for the common run: a constant-data header (0x0B80..0x0BFF) with count n. It can be a single memcpy into vsc.
 - Convert the range checks in ApplyImmediate into a switch on the method.
-- The TMP LOGR blocks (c158 in ApplyConstant, vertex arrays in RunCommands) are on the hot path. Remove them or compile them out.
+- The c158 and vertex-array trace logs (ApplyConstant, RunCommands) are compiled out unless XBE_D3D8_TRACE_PUSH is set.
 
 7. Locking.
 - Almost every HLE entry takes a recursive_mutex, but SetTransform, SetMaterial, SetRenderState*, SetTextureState* and SetScreenSpaceOffset don't. So the lock isn't actually guarding consistent state.
